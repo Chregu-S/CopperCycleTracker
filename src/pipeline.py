@@ -18,6 +18,24 @@ from src.data_fetcher import fetch_all_fred, fetch_all_yf, fetch_cftc_copper
 logger = logging.getLogger(__name__)
 
 
+def _normalize_dt_index(obj: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
+    """Normiert DatetimeIndex einheitlich auf tz-naive datetime64[ns]."""
+    out = obj.copy()
+    idx = pd.to_datetime(out.index)
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    out.index = idx.astype("datetime64[ns]")
+    return out
+
+
+def _to_dt_ns(series: pd.Series) -> pd.Series:
+    """Normiert eine Datums-Series einheitlich auf tz-naive datetime64[ns]."""
+    s = pd.to_datetime(series)
+    if getattr(s.dt, "tz", None) is not None:
+        s = s.dt.tz_localize(None)
+    return s.astype("datetime64[ns]")
+
+
 def _adj_open(df: pd.DataFrame) -> pd.Series:
     """Berechnet split- und dividendenbereinigte Open-Kurse."""
     adj_factor = df["Adj Close"] / df["Close"]
@@ -44,7 +62,6 @@ def build_spliced_miner_proxy(
         axis=1,
     ).reindex(basket_close.index).ffill()
 
-    # Quartalsweise Rebalancierung auf 50/50 simulieren
     dates = basket_close.index
     quarters = dates.to_period("Q")
 
@@ -72,7 +89,6 @@ def build_spliced_miner_proxy(
         port_ret = w_fcx * r_fcx + w_scco * r_scco
         idx_close[i] = idx_close[i - 1] * (1.0 + port_ret)
 
-        # Gewichte driften lassen bis zum nächsten Quartalswechsel
         g_fcx = w_fcx * (1.0 + r_fcx)
         g_scco = w_scco * (1.0 + r_scco)
         total = g_fcx + g_scco
@@ -83,7 +99,6 @@ def build_spliced_miner_proxy(
         index=dates,
     )
 
-    # Splicing auf COPX am ersten gemeinsamen Handelstag
     copx_df = pd.DataFrame(
         {"miner_close": copx["Adj Close"], "miner_open": _adj_open(copx)},
         index=copx.index,
@@ -102,7 +117,7 @@ def build_spliced_miner_proxy(
     live_copx = copx_df.copy()
     live_copx["proxy_source"] = "COPX"
 
-    spliced = pd.concat([pre_copx, live_copx]).sort_index()
+    spliced = _normalize_dt_index(pd.concat([pre_copx, live_copx]).sort_index())
     spliced.index.name = "date"
     return spliced
 
@@ -114,8 +129,9 @@ def _apply_month_end_lag(series: pd.Series, days_after_month_end: int) -> pd.Dat
     """
     df = series.dropna().reset_index()
     df.columns = ["obs_date", "value"]
+    df["obs_date"] = _to_dt_ns(df["obs_date"])
     month_end = df["obs_date"] + pd.offsets.MonthEnd(0)
-    df["available_date"] = month_end + pd.to_timedelta(days_after_month_end, unit="D")
+    df["available_date"] = _to_dt_ns(month_end + pd.to_timedelta(days_after_month_end, unit="D"))
     return df[["available_date", "obs_date", "value"]].sort_values("available_date")
 
 
@@ -128,16 +144,16 @@ def build_spliced_copper_price(
     Kombiniert FRED PCOPPUSDM (USD/t -> USD/lb, inkl. +45d Lag) als Warm-up vor 08/2000
     mit täglichen COMEX Copper Futures (HG=F) ab Verfügbarkeit.
     """
-    hg_close = hg_df["Close"].dropna().sort_index()
+    target_idx = pd.to_datetime(target_dates).astype("datetime64[ns]")
+    hg_close = _normalize_dt_index(hg_df["Close"].dropna().sort_index())
     hg_start = hg_close.index.min()
 
-    # Point-in-Time Warm-up-Reihe auf target_dates mappen
     lagged_fred = _apply_month_end_lag(
         pcoppusdm / METRIC_TON_TO_LBS,
         PUBLICATION_LAGS["PCOPPUSDM_DAYS_AFTER_MONTH_END"],
     )
 
-    grid = pd.DataFrame({"date": target_dates}).sort_values("date")
+    grid = pd.DataFrame({"date": target_idx}).sort_values("date")
     merged_fred = pd.merge_asof(
         grid,
         lagged_fred[["available_date", "value"]],
@@ -146,11 +162,13 @@ def build_spliced_copper_price(
         direction="backward",
     ).set_index("date")["value"]
 
-    # Tägliche HG=F-Werte auf denselben Kalender forward-fillen (nur ab hg_start)
-    hg_aligned = hg_close.reindex(target_dates).ffill()
+    hg_aligned = hg_close.reindex(target_idx).ffill()
 
-    # Vor hg_start: FRED (Point-in-Time); ab hg_start: HG=F
-    copper = pd.Series(np.where(target_dates < hg_start, merged_fred, hg_aligned), index=target_dates, name="copper_price")
+    copper = pd.Series(
+        np.where(target_idx < hg_start, merged_fred, hg_aligned),
+        index=target_idx,
+        name="copper_price",
+    )
     return copper
 
 
@@ -165,7 +183,6 @@ def _rolling_percentile(series: pd.Series, window: int, min_periods: int | None 
         valid = arr[~np.isnan(arr)]
         if len(valid) < mp or np.isnan(arr[-1]):
             return np.nan
-        # Anteil historischer Werte <= aktueller Wert
         return float(np.mean(valid <= arr[-1]))
 
     return series.rolling(window=window, min_periods=mp).apply(_pct_rank, raw=True)
@@ -178,9 +195,14 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
     """
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 
-    yf_data = fetch_all_yf(force_refresh=force_refresh)
-    fred_data = fetch_all_fred(force_refresh=force_refresh)
-    cftc_df = fetch_cftc_copper(force_refresh_current_year=force_refresh)
+    yf_raw = fetch_all_yf(force_refresh=force_refresh)
+    fred_raw = fetch_all_fred(force_refresh=force_refresh)
+    cftc_df = fetch_cftc_copper(force_refresh_current_year=force_refresh).copy()
+
+    # Einheitliche datetime64[ns]-Normierung für alle Quellen (Pandas 3.x Kompatibilität)
+    yf_data = {k: _normalize_dt_index(v) for k, v in yf_raw.items()}
+    fred_data = {k: _normalize_dt_index(v) for k, v in fred_raw.items()}
+    cftc_df["report_date"] = _to_dt_ns(cftc_df["report_date"])
 
     # 1. Tägliches Basis-Grid (Handelstage des Miner-Proxys)
     daily = build_spliced_miner_proxy(yf_data["COPX"], yf_data["FCX"], yf_data["SCCO"])
@@ -196,12 +218,13 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
     logger.info("Gespeichert: %s (%d Handelstage)", DAILY_PARQUET.name, len(daily))
 
     # 2. Wöchentliches Resampling (W-FRI: Freitag-Schlusskurse)
-    weekly = daily.resample("W-FRI").last().dropna(subset=["miner_close", "copper_price"]).copy()
+    weekly = _normalize_dt_index(
+        daily.resample("W-FRI").last().dropna(subset=["miner_close", "copper_price"])
+    )
     weekly.index.name = "week_end"
 
-    # Letztes tatsächliches Handelsdatum der jeweiligen Woche dokumentieren
     last_trade_date = daily.index.to_series().resample("W-FRI").last()
-    weekly["last_trade_date"] = last_trade_date.reindex(weekly.index)
+    weekly["last_trade_date"] = _to_dt_ns(last_trade_date.reindex(weekly.index))
 
     # 3. Point-in-Time Merge: CPIAUCNS (Monatsende + 20 Kalendertage)
     cpi_pit = _apply_month_end_lag(
@@ -209,6 +232,8 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
         PUBLICATION_LAGS["CPIAUCNS_DAYS_AFTER_MONTH_END"],
     )
     weekly_reset = weekly.reset_index()
+    weekly_reset["week_end"] = _to_dt_ns(weekly_reset["week_end"])
+
     weekly_reset = pd.merge_asof(
         weekly_reset,
         cpi_pit.rename(columns={"value": "cpi_nsa", "obs_date": "cpi_obs_date", "available_date": "cpi_avail_date"}),
@@ -219,8 +244,8 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
 
     # 4. Point-in-Time Merge: CFTC COT (Report Dienstag + 3 Tage = Freitag 15:30 ET)
     cftc_pit = cftc_df.copy()
-    cftc_pit["cot_avail_date"] = cftc_pit["report_date"] + pd.to_timedelta(
-        PUBLICATION_LAGS["CFTC_COT_CALENDAR_DAYS"], unit="D"
+    cftc_pit["cot_avail_date"] = _to_dt_ns(
+        cftc_pit["report_date"] + pd.to_timedelta(PUBLICATION_LAGS["CFTC_COT_CALENDAR_DAYS"], unit="D")
     )
     cftc_pit = cftc_pit.sort_values("cot_avail_date")
 
@@ -238,25 +263,24 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
     exec_lookup = daily[["miner_open", "miner_close"]].reset_index().rename(
         columns={"date": "exec_date", "miner_open": "exec_open", "miner_close": "exec_close"}
     )
+    exec_lookup["exec_date"] = _to_dt_ns(exec_lookup["exec_date"])
+
     weekly_reset = pd.merge_asof(
         weekly_reset,
         exec_lookup,
         left_on="week_end",
         right_on="exec_date",
         direction="forward",
-        allow_exact_matches=False,  # Zwingend t+1 (kein Same-Bar-Bias!)
+        allow_exact_matches=False,
     )
 
     weekly = weekly_reset.set_index("week_end")
 
     # 6. Ökonomische Basis-Faktoren berechnen
-    # CPI auf 100 normieren (nur Skalierung; Perzentile sind skaleninvariant)
     weekly["real_copper"] = weekly["copper_price"] / (weekly["cpi_nsa"] / 100.0)
     weekly["miners_to_copper"] = weekly["miner_close"] / weekly["copper_price"]
     weekly["copper_to_gold"] = weekly["copper_price"] / weekly["gold_price"]
     weekly["miners_to_spy"] = weekly["miner_close"] / weekly["spy_close"]
-
-    # 3-Jahres-Drawdown (156 Wochen) als Diagnose-Größe
     weekly["miner_dd_3y"] = weekly["miner_close"] / weekly["miner_close"].rolling(156, min_periods=52).max() - 1.0
 
     # 7. Point-in-Time Rolling-Perzentile (3J, 5J, 7J für Sensitivitäts-Checks)
@@ -278,7 +302,7 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
         weekly[f"rs_spy_sma_{w}w"] = weekly["miners_to_spy"].rolling(w).mean()
 
     weekly["copper_ret_13w"] = weekly["copper_price"].pct_change(13)
-    weekly["miner_low_26w"] = weekly["miner_close"].rolling(26).min().shift(1)  # Vorwochen-Tief für Stop-Check
+    weekly["miner_low_26w"] = weekly["miner_close"].rolling(26).min().shift(1)
 
     weekly.to_parquet(WEEKLY_PARQUET)
     logger.info(

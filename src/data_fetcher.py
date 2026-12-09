@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import time
-import zipfile
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -13,9 +12,7 @@ import yfinance as yf
 
 from src.config import (
     CFTC_COPPER_CODE,
-    CFTC_HIST_URL,
     CFTC_RAW_DIR,
-    CFTC_YEAR_URL_TEMPLATE,
     DATA_START_DATE,
     DEFAULT_CACHE_TTL_HOURS,
     FRED_SERIES,
@@ -26,8 +23,16 @@ from src.config import (
 logger = logging.getLogger(__name__)
 
 HTTP_HEADERS = {
-    "User-Agent": "CopperCycleQuantSystem/1.0 (Data Pipeline; Python requests)"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/csv,application/json,*/*;q=0.8",
 }
+
+CFTC_SODA_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
+FRED_API_URL = "https://api.stlouisfed.org/fred/series/observations"
 
 
 def _ensure_dirs() -> None:
@@ -42,13 +47,16 @@ def _is_cache_fresh(path: Path, ttl_hours: int) -> bool:
     return age_seconds < ttl_hours * 3600
 
 
-def _http_get_with_retry(url: str, timeout: int = 30, retries: int = 3) -> requests.Response:
+def _http_get_with_retry(
+    url: str,
+    params: dict | None = None,
+    timeout: int = 30,
+    retries: int = 3,
+) -> requests.Response:
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
-            resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
-            if resp.status_code == 404:
-                return resp
+            resp = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=timeout)
             resp.raise_for_status()
             return resp
         except requests.RequestException as exc:
@@ -68,7 +76,6 @@ def fetch_yf_ticker(
     force_refresh: bool = False,
     cache_ttl_hours: int = DEFAULT_CACHE_TTL_HOURS,
 ) -> pd.DataFrame:
-    """Lädt tägliche OHLC + Adj Close Daten von Yahoo Finance mit Parquet-Cache."""
     _ensure_dirs()
     cache_path = RAW_DIR / f"yf_{name.lower()}.parquet"
 
@@ -83,15 +90,15 @@ def fetch_yf_ticker(
         auto_adjust=False,
         progress=False,
         actions=False,
+        threads=False,
+        timeout=20,
     )
 
     if df is None or df.empty:
         if cache_path.exists():
-            logger.warning("Leere YF-Antwort für %s – nutze Fallback-Cache.", name)
             return pd.read_parquet(cache_path)
         raise ValueError(f"Keine Daten von Yahoo Finance für {ticker} erhalten.")
 
-    # MultiIndex (Price, Ticker) bei neueren yfinance-Versionen auflösen
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
@@ -99,7 +106,6 @@ def fetch_yf_ticker(
     df.index = pd.to_datetime(df.index).tz_localize(None)
     df.index.name = "date"
 
-    # Standardspalten extrahieren; falls Adj Close fehlt (z. B. Futures), Close nutzen
     if "Adj Close" not in df.columns:
         df["Adj Close"] = df["Close"]
 
@@ -123,7 +129,7 @@ def fetch_all_yf(
 
 
 # ---------------------------------------------------------------------------
-# 2. FRED Fetcher (direkter CSV-Endpoint, kein API-Key nötig)
+# 2. FRED Fetcher (Official API falls FRED_API_KEY gesetzt, sonst CSV-Fallback)
 # ---------------------------------------------------------------------------
 def fetch_fred_series(
     name: str,
@@ -131,33 +137,45 @@ def fetch_fred_series(
     force_refresh: bool = False,
     cache_ttl_hours: int = DEFAULT_CACHE_TTL_HOURS,
 ) -> pd.Series:
-    """Lädt eine FRED-Zeitreihe als pandas Series mit DatetimeIndex."""
     _ensure_dirs()
     cache_path = RAW_DIR / f"fred_{name.lower()}.parquet"
 
     if not force_refresh and _is_cache_fresh(cache_path, cache_ttl_hours):
         logger.info("Lade FRED %s aus Cache.", name)
-        cached = pd.read_parquet(cache_path)
-        return cached.iloc[:, 0]
+        return pd.read_parquet(cache_path).iloc[:, 0]
 
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-    logger.info("Lade FRED %s (%s)...", name, series_id)
-    resp = _http_get_with_retry(url)
+    api_key = os.getenv("FRED_API_KEY", "").strip()
 
-    df = pd.read_csv(io.StringIO(resp.text), na_values=[".", ""])
-    date_col, val_col = df.columns[0], df.columns[1]
-    df[date_col] = pd.to_datetime(df[date_col])
-    df[val_col] = pd.to_numeric(df[val_col], errors="coerce")
+    if api_key:
+        logger.info("Lade FRED %s (%s) über offizielle API...", name, series_id)
+        params = {
+            "series_id": series_id,
+            "api_key": api_key,
+            "file_type": "json",
+            "observation_start": DATA_START_DATE,
+        }
+        resp = _http_get_with_retry(FRED_API_URL, params=params, timeout=30)
+        obs = resp.json().get("observations", [])
+        df = pd.DataFrame(obs)[["date", "value"]]
+        df["date"] = pd.to_datetime(df["date"])
+        df["value"] = pd.to_numeric(df["value"], errors="coerce")
+        series = df.dropna(subset=["value"]).set_index("date")["value"].sort_index().rename(name)
+    else:
+        logger.info("Lade FRED %s (%s) über CSV-Endpoint...", name, series_id)
+        url = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+        resp = _http_get_with_retry(
+            url,
+            params={"id": series_id, "cosd": DATA_START_DATE},
+            timeout=35,
+        )
+        df = pd.read_csv(io.StringIO(resp.text), na_values=[".", ""])
+        date_col, val_col = df.columns[0], df.columns[1]
+        df[date_col] = pd.to_datetime(df[date_col])
+        df[val_col] = pd.to_numeric(df[val_col], errors="coerce")
+        series = df.dropna(subset=[val_col]).set_index(date_col)[val_col].sort_index().rename(name)
 
-    series = (
-        df.dropna(subset=[val_col])
-        .set_index(date_col)[val_col]
-        .sort_index()
-        .rename(name)
-    )
     series.index.name = "date"
     series = series[~series.index.duplicated(keep="last")]
-
     series.to_frame().to_parquet(cache_path)
     return series
 
@@ -173,108 +191,59 @@ def fetch_all_fred(
 
 
 # ---------------------------------------------------------------------------
-# 3. CFTC Legacy Futures Only Fetcher (COMEX Copper, Code 085692)
+# 3. CFTC Legacy Futures Only Fetcher via Public Reporting SODA API
 # ---------------------------------------------------------------------------
-def _parse_cftc_zip_bytes(raw_bytes: bytes) -> pd.DataFrame:
-    """Extrahiert COMEX Copper (085692) aus einer CFTC Legacy Futures ZIP-Datei."""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-        txt_files = [f for f in zf.namelist() if f.lower().endswith((".txt", ".csv"))]
-        if not txt_files:
-            raise ValueError("Keine Text-/CSV-Datei im CFTC-ZIP gefunden.")
-        with zf.open(txt_files[0]) as fh:
-            df = pd.read_csv(fh, dtype=str, low_memory=False)
-
-    df.columns = [c.strip() for c in df.columns]
-
-    # Spaltennamen robust matchen (CFTC nutzt teils leicht abweichende Schreibweisen)
-    col_map = {c.lower(): c for c in df.columns}
-    code_col = col_map.get("cftc contract market code")
-    date_col = col_map.get("as of date in form yyyy-mm-dd") or col_map.get("report_date_as_yyyy-mm-dd")
-    oi_col = col_map.get("open interest (all)")
-    nc_long_col = col_map.get("noncommercial positions-long (all)")
-    nc_short_col = col_map.get("noncommercial positions-short (all)")
-    comm_long_col = col_map.get("commercial positions-long (all)")
-    comm_short_col = col_map.get("commercial positions-short (all)")
-
-    required = [code_col, date_col, oi_col, nc_long_col, nc_short_col]
-    if any(c is None for c in required):
-        raise ValueError(f"Unerwartetes CFTC-Schema. Vorhandene Spalten: {list(df.columns)[:12]}")
-
-    codes = df[code_col].astype(str).str.strip().str.zfill(6)
-    copper = df.loc[codes == CFTC_COPPER_CODE].copy()
-
-    if copper.empty:
-        return pd.DataFrame()
-
-    out = pd.DataFrame(
-        {
-            "report_date": pd.to_datetime(copper[date_col].str.strip(), errors="coerce"),
-            "open_interest": pd.to_numeric(copper[oi_col], errors="coerce"),
-            "noncomm_long": pd.to_numeric(copper[nc_long_col], errors="coerce"),
-            "noncomm_short": pd.to_numeric(copper[nc_short_col], errors="coerce"),
-            "comm_long": pd.to_numeric(copper[comm_long_col], errors="coerce") if comm_long_col else pd.NA,
-            "comm_short": pd.to_numeric(copper[comm_short_col], errors="coerce") if comm_short_col else pd.NA,
-        }
-    )
-    return out.dropna(subset=["report_date", "open_interest", "noncomm_long", "noncomm_short"])
-
-
 def fetch_cftc_copper(
     force_refresh_current_year: bool = False,
     cache_ttl_hours: int = DEFAULT_CACHE_TTL_HOURS,
 ) -> pd.DataFrame:
-    """
-    Lädt die komplette CFTC Legacy COT Historie (1986–heute) für COMEX Copper.
-    Abgeschlossene Jahre werden dauerhaft gecacht; nur das laufende Jahr wird erneuert.
-    """
     _ensure_dirs()
-    current_year = datetime.now(timezone.utc).year
-    frames: list[pd.DataFrame] = []
+    cache_path = CFTC_RAW_DIR / "cftc_copper_legacy.parquet"
 
-    # A) Historisches Bulk-Archiv 1986–2016 (permanent gecacht)
-    hist_cache = CFTC_RAW_DIR / "cftc_copper_1986_2016.parquet"
-    if hist_cache.exists():
-        frames.append(pd.read_parquet(hist_cache))
-    else:
-        logger.info("Lade CFTC Historie 1986–2016 (einmalig)...")
-        resp = _http_get_with_retry(CFTC_HIST_URL, timeout=60)
-        hist_df = _parse_cftc_zip_bytes(resp.content)
-        hist_df.to_parquet(hist_cache, index=False)
-        frames.append(hist_df)
+    if not force_refresh_current_year and _is_cache_fresh(cache_path, cache_ttl_hours):
+        logger.info("Lade CFTC Copper aus Cache.")
+        return pd.read_parquet(cache_path)
 
-    # B) Einzeljahre ab 2017 bis aktuelles Jahr
-    for year in range(2017, current_year + 1):
-        year_cache = CFTC_RAW_DIR / f"cftc_copper_{year}.parquet"
-        is_current = year == current_year
+    logger.info("Lade CFTC Copper (Code %s) über Public Reporting API...", CFTC_COPPER_CODE)
+    code_no_zero = CFTC_COPPER_CODE.lstrip("0")
+    params = {
+        "$select": (
+            "report_date_as_yyyy_mm_dd,"
+            "open_interest_all,"
+            "noncomm_positions_long_all,"
+            "noncomm_positions_short_all,"
+            "comm_positions_long_all,"
+            "comm_positions_short_all"
+        ),
+        "$where": (
+            f"cftc_contract_market_code='{CFTC_COPPER_CODE}' "
+            f"OR cftc_contract_market_code='{code_no_zero}'"
+        ),
+        "$order": "report_date_as_yyyy_mm_dd ASC",
+        "$limit": 5000,
+    }
 
-        if year_cache.exists():
-            if not is_current:
-                frames.append(pd.read_parquet(year_cache))
-                continue
-            if not force_refresh_current_year and _is_cache_fresh(year_cache, cache_ttl_hours):
-                frames.append(pd.read_parquet(year_cache))
-                continue
+    resp = _http_get_with_retry(CFTC_SODA_URL, params=params, timeout=30)
+    records = resp.json()
+    if not records:
+        if cache_path.exists():
+            return pd.read_parquet(cache_path)
+        raise RuntimeError("Keine CFTC-Daten über die Public Reporting API erhalten.")
 
-        url = CFTC_YEAR_URL_TEMPLATE.format(year=year)
-        logger.info("Lade CFTC Jahr %d...", year)
-        resp = _http_get_with_retry(url, timeout=45)
-
-        if resp.status_code == 404:
-            logger.warning("CFTC-Archiv für %d noch nicht verfügbar (404) – übersprungen.", year)
-            if year_cache.exists():
-                frames.append(pd.read_parquet(year_cache))
-            continue
-
-        year_df = _parse_cftc_zip_bytes(resp.content)
-        if not year_df.empty:
-            year_df.to_parquet(year_cache, index=False)
-            frames.append(year_df)
-
-    if not frames:
-        raise RuntimeError("Keine CFTC-Daten geladen.")
+    raw_df = pd.DataFrame(records)
+    out = pd.DataFrame(
+        {
+            "report_date": pd.to_datetime(raw_df["report_date_as_yyyy_mm_dd"], errors="coerce"),
+            "open_interest": pd.to_numeric(raw_df["open_interest_all"], errors="coerce"),
+            "noncomm_long": pd.to_numeric(raw_df["noncomm_positions_long_all"], errors="coerce"),
+            "noncomm_short": pd.to_numeric(raw_df["noncomm_positions_short_all"], errors="coerce"),
+            "comm_long": pd.to_numeric(raw_df.get("comm_positions_long_all"), errors="coerce"),
+            "comm_short": pd.to_numeric(raw_df.get("comm_positions_short_all"), errors="coerce"),
+        }
+    )
 
     combined = (
-        pd.concat(frames, ignore_index=True)
+        out.dropna(subset=["report_date", "open_interest", "noncomm_long", "noncomm_short"])
         .drop_duplicates(subset=["report_date"], keep="last")
         .sort_values("report_date")
         .reset_index(drop=True)
@@ -282,4 +251,6 @@ def fetch_cftc_copper(
     combined["cot_net_spec_oi"] = (
         (combined["noncomm_long"] - combined["noncomm_short"]) / combined["open_interest"]
     )
+
+    combined.to_parquet(cache_path, index=False)
     return combined

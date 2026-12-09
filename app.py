@@ -36,10 +36,15 @@ def load_weekly_data() -> pd.DataFrame:
     return pd.read_parquet(WEEKLY_PARQUET)
 
 
+def _fmt_pct(val: float) -> str:
+    return "–" if pd.isna(val) else f"{val * 100:.1f}%"
+
+
 def _format_summary_df(df: pd.DataFrame) -> pd.DataFrame:
     pct_rows = {
         "Total Return",
         "CAGR",
+        "Ann. Return (nur investiert)",
         "Ann. Volatilität",
         "Max Drawdown",
         "Exposure (% Zeit)",
@@ -64,7 +69,7 @@ def _format_summary_df(df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Sidebar: Daten-Steuerung & Strategie-Parameter
 # ---------------------------------------------------------------------------
-st.sidebar.title("Copper Cycle Engine")
+st.sidebar.title("Copper Cycle Engine V2")
 
 if st.sidebar.button("Daten neu laden (--force)", use_container_width=True):
     with st.spinner("Lade Marktdaten, FRED & CFTC COT..."):
@@ -73,59 +78,83 @@ if st.sidebar.button("Daten neu laden (--force)", use_container_width=True):
     st.sidebar.success("Daten aktualisiert.")
 
 weekly_raw = load_weekly_data()
-weekly_enriched = add_composite_and_forward_returns(weekly_raw)
+weekly_enriched = add_composite_and_forward_returns(weekly_raw, only_complete_weeks=True)
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("Stufe 1: Regime / Setup")
+pillar_set = st.sidebar.radio(
+    "Faktor-Modell (Säule 2)",
+    options=["v2_copper_gold", "v1_miners_copper"],
+    format_func=lambda x: "V2: Copper/Gold (empfohlen)" if x == "v2_copper_gold" else "V1: Miners/Copper (Alt)",
+)
 regime_mode = st.sidebar.radio(
     "Aggregationslogik",
     options=["average", "two_of_three"],
     format_func=lambda x: "Ø Regime-Score" if x == "average" else "Mind. 2 aus 3 Säulen",
 )
 regime_threshold = st.sidebar.slider("Setup-Schwelle (Perzentil)", 0.15, 0.50, 0.35, 0.05)
-pct_window_core = st.sidebar.selectbox("Rolling-Fenster (Real Cu & Miners/Cu)", ["3y", "5y", "7y"], index=1)
+pct_window_core = st.sidebar.selectbox("Rolling-Fenster (Real Cu & Säule 2)", ["3y", "5y", "7y"], index=1)
 pct_window_cot = st.sidebar.selectbox("Rolling-Fenster (CFTC COT)", ["3y", "5y", "7y"], index=0)
 grace_weeks = st.sidebar.slider("Grace-Window nach Setup (Wochen)", 0, 16, 8, 2)
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("Stufe 2: Einstiegs-Trigger")
 entry_sma = st.sidebar.select_slider("Trend-SMA (Wochen)", options=[15, 20, 25, 30, 40], value=20)
+req_sma_rising = st.sidebar.checkbox("V2: Entry-SMA steigend (4W-Slope > 0)", value=True)
 req_copper = st.sidebar.checkbox("Bestätigung: Kupfer > SMA", value=True)
 req_rs = st.sidebar.checkbox("Zusatz: Relative Stärke (Miners/SPY > SMA)", value=False)
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("Stufe 3: Exit & Kosten")
+st.sidebar.subheader("Stufe 3: Dual-Leash Exit & Kosten")
+trend_exit_sma = st.sidebar.select_slider("Weite Leine (Haupttrend-SMA)", options=[25, 30, 40], value=40)
+oh_exit_sma = st.sidebar.select_slider("Enge Leine bei Überhitzung (SMA)", options=[15, 20, 25, 30], value=20)
 oh_copper = st.sidebar.slider("Überhitzung Real Copper (≥)", 0.70, 0.95, 0.80, 0.05)
 oh_cot = st.sidebar.slider("Überhitzung COT (≥)", 0.70, 0.95, 0.85, 0.05)
-exit_sma = st.sidebar.select_slider("Exit-Trendbruch SMA (Wochen)", options=[20, 25, 30, 40], value=30)
-use_stop = st.sidebar.checkbox("Fehlsignal-Stop (neues 26W-Tief)", value=True)
+min_hold_weeks = st.sidebar.slider("Mindest-Haltedauer vor Überhitzungs-Exit (W)", 0, 26, 13, 1)
+use_stop = st.sidebar.checkbox("Zusatz: Harter Stop (neues 26W-Tief)", value=False)
 cost_bps = st.sidebar.number_input("Kosten + Slippage (bps / Seite)", min_value=0.0, max_value=100.0, value=15.0, step=5.0)
+cash_rate_pct = st.sidebar.slider("Cash-Zins wenn nicht investiert (% p.a.)", 0.0, 5.0, 0.0, 0.5)
 
 cfg = StrategyConfig(
+    pillar_set=pillar_set,
     pct_window_core=pct_window_core,
     pct_window_cot=pct_window_cot,
     regime_mode=regime_mode,
     regime_threshold=regime_threshold,
     grace_weeks=grace_weeks,
     entry_sma_weeks=entry_sma,
+    require_sma_rising=req_sma_rising,
     require_copper_confirm=req_copper,
     require_rs_confirm=req_rs,
     overheat_copper_pct=oh_copper,
     overheat_cot_pct=oh_cot,
-    exit_sma_weeks=exit_sma,
+    overheat_exit_sma_weeks=oh_exit_sma,
+    trend_exit_sma_weeks=trend_exit_sma,
+    min_hold_weeks=min_hold_weeks,
     use_stop_loss=use_stop,
     cost_bps_per_side=cost_bps,
+    cash_rate_annual=cash_rate_pct / 100.0,
 )
 
-bt_full, trades_full = run_backtest(weekly_raw, cfg, start_date=BACKTEST_START_DATE)
+bt_full, trades_full = run_backtest(weekly_raw, cfg, start_date=BACKTEST_START_DATE, only_complete_weeks=True)
 
 # ---------------------------------------------------------------------------
 # Header & Tabs
 # ---------------------------------------------------------------------------
 st.title("Copper Miners Cyclical Investing System")
+skipped_partial = (
+    int((~weekly_raw["is_complete_week"]).sum())
+    if "is_complete_week" in weekly_raw.columns
+    else 0
+)
+partial_note = (
+    f" | {skipped_partial} laufende unvollständige Woche ausgeblendet"
+    if skipped_partial > 0
+    else ""
+)
 st.caption(
-    f"Point-in-Time Datensatz: {bt_full.index.min().date()} bis {bt_full.index.max().date()} "
-    f"({len(bt_full)} Wochen | Proxy: 50/50 FCX+SCCO vor 04/2010, COPX ab 04/2010)"
+    f"Point-in-Time Datensatz (abgeschlossene Wochen): {bt_full.index.min().date()} bis {bt_full.index.max().date()} "
+    f"({len(bt_full)} Wochen | Proxy: 50/50 FCX+SCCO vor 04/2010, COPX ab 04/2010{partial_note})"
 )
 
 tab1, tab2, tab3, tab4 = st.tabs(
@@ -151,15 +180,26 @@ with tab1:
         "NEUTRAL": "gray",
     }.get(status, "gray")
 
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.markdown(f"**Aktueller Status ({bt_full.index[-1].date()})**")
-    c1.markdown(f":{badge_color}[### {status}]")
-    c2.metric("Regime-Score (Ø 3 Säulen)", f"{latest['regime_score'] * 100:.1f}%", f"Schwelle ≤ {int(regime_threshold*100)}%")
-    c3.metric(f"Real Copper ({pct_window_core})", f"{latest[f'real_copper_pct_{pct_window_core}'] * 100:.1f}%", f"${latest['copper_price']:.2f}/lb")
-    c4.metric(f"Miners/Copper ({pct_window_core})", f"{latest[f'miners_to_copper_pct_{pct_window_core}'] * 100:.1f}%")
-    c5.metric(f"CFTC COT ({pct_window_cot})", f"{latest[f'cot_pct_{pct_window_cot}'] * 100:.1f}%")
+    p2_label = f"Copper/Gold ({pct_window_core})" if pillar_set == "v2_copper_gold" else f"Miners/Copper ({pct_window_core})"
 
-    # Zyklus-Chart: Proxy-Preis + Regime-Score + Watchlist/Invested-Zonen
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.markdown(f"**Status ({bt_full.index[-1].date()})**")
+    c1.markdown(f"### :{badge_color}[{status}]")
+    c2.metric("Regime-Score (Ø 3 Säulen)", _fmt_pct(latest["regime_score"]), f"Schwelle ≤ {int(regime_threshold*100)}%")
+    c3.metric(f"Real Copper ({pct_window_core})", _fmt_pct(latest[f"real_copper_pct_{pct_window_core}"]), f"${latest['copper_price']:.2f}/lb")
+    c4.metric(p2_label, _fmt_pct(latest["pillar2_pct"]))
+    c5.metric(f"CFTC COT ({pct_window_cot})", _fmt_pct(latest[f"cot_pct_{pct_window_cot}"]))
+
+    # Daten-Frische & Point-in-Time-Audit
+    cot_dt = pd.to_datetime(latest.get("cot_report_date")).strftime("%Y-%m-%d") if pd.notna(latest.get("cot_report_date")) else "–"
+    cpi_dt = pd.to_datetime(latest.get("cpi_obs_date")).strftime("%Y-%m") if pd.notna(latest.get("cpi_obs_date")) else "–"
+    hy_dt = pd.to_datetime(latest.get("hy_obs_date")).strftime("%Y-%m-%d") if pd.notna(latest.get("hy_obs_date")) else "–"
+    st.caption(
+        f"**Daten-Frische (Point-in-Time für {bt_full.index[-1].date()}):** "
+        f"Letzter Handelstag: `{pd.to_datetime(latest['last_trade_date']).strftime('%Y-%m-%d')}` | "
+        f"CFTC COT Stichtag: `{cot_dt}` | FRED CPI Monat: `{cpi_dt}` | HY OAS Stand: `{hy_dt}`"
+    )
+
     fig_live = make_subplots(
         rows=2,
         cols=1,
@@ -177,8 +217,17 @@ with tab1:
         go.Scatter(
             x=bt_full.index,
             y=bt_full[f"miner_sma_{entry_sma}w"],
-            name=f"{entry_sma}W SMA",
+            name=f"Entry {entry_sma}W SMA",
             line=dict(color="gray", width=1, dash="dot"),
+        ),
+        row=1, col=1,
+    )
+    fig_live.add_trace(
+        go.Scatter(
+            x=bt_full.index,
+            y=bt_full[f"miner_sma_{trend_exit_sma}w"],
+            name=f"Trend {trend_exit_sma}W SMA",
+            line=dict(color="#ff7f0e", width=1.2, dash="dash"),
         ),
         row=1, col=1,
     )
@@ -202,11 +251,15 @@ with tab1:
     fig_live.update_yaxes(type="log", row=1, col=1)
 
     fig_live.add_trace(
-        go.Scatter(x=bt_full.index, y=bt_full["regime_score"] * 100, name="Ø Regime-Score (%)", line=dict(color="black", width=2)),
+        go.Scatter(x=bt_full.index, y=bt_full["regime_score"] * 100, name="Ø Regime-Score (%)", line=dict(color="#e5e5e5", width=2)),
         row=2, col=1,
     )
     fig_live.add_trace(
         go.Scatter(x=bt_full.index, y=bt_full[f"real_copper_pct_{pct_window_core}"] * 100, name="Real Copper %", line=dict(width=1, dash="dot")),
+        row=2, col=1,
+    )
+    fig_live.add_trace(
+        go.Scatter(x=bt_full.index, y=bt_full["pillar2_pct"] * 100, name=f"{p2_label} %", line=dict(width=1, dash="dot")),
         row=2, col=1,
     )
     fig_live.add_trace(
@@ -252,7 +305,8 @@ with tab2:
                 "HAC t-Stat": "{:+.2f}",
                 "HAC p-Wert": "{:.3f}",
                 "R²": "{:.1%}",
-            }
+            },
+            na_rep="–",
         ),
         use_container_width=True,
         hide_index=True,
@@ -268,10 +322,10 @@ with tab2:
     reg = compute_factor_regression(val_df, selected_factor, selected_horizon)
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Spearman Rangkorrelation", f"{reg['spearman_rho']:+.2f}")
-    m2.metric("Newey-West t-Statistik", f"{reg['hac_tstat']:+.2f}")
-    m3.metric("Newey-West p-Wert", f"{reg['hac_pvalue']:.3f}")
-    m4.metric("Erklärte Varianz (R²)", f"{reg['r_squared'] * 100:.1f}%")
+    m1.metric("Spearman Rangkorrelation", f"{reg['spearman_rho']:+.2f}" if pd.notna(reg["spearman_rho"]) else "–")
+    m2.metric("Newey-West t-Statistik", f"{reg['hac_tstat']:+.2f}" if pd.notna(reg["hac_tstat"]) else "–")
+    m3.metric("Newey-West p-Wert", f"{reg['hac_pvalue']:.3f}" if pd.notna(reg["hac_pvalue"]) else "–")
+    m4.metric("Erklärte Varianz (R²)", f"{reg['r_squared'] * 100:.1f}%" if pd.notna(reg["r_squared"]) else "–")
 
     if not qt.empty:
         c_left, c_right = st.columns([1.2, 1])
@@ -344,11 +398,10 @@ with tab3:
 
     col_tbl.dataframe(_format_summary_df(summary_full), use_container_width=True)
 
-    # Pflicht-Check: Regime-Split Pre-COPX vs. Live COPX
     st.markdown("---")
     st.subheader("Survivorship- & Out-of-Sample-Split: Pre-COPX vs. Live COPX")
-    bt_pre, tr_pre = run_backtest(weekly_raw, cfg, start_date=BACKTEST_START_DATE, end_date="2010-04-19")
-    bt_live, tr_live = run_backtest(weekly_raw, cfg, start_date="2010-04-20")
+    bt_pre, tr_pre = run_backtest(weekly_raw, cfg, start_date=BACKTEST_START_DATE, end_date="2010-04-19", only_complete_weeks=True)
+    bt_live, tr_live = run_backtest(weekly_raw, cfg, start_date="2010-04-20", only_complete_weeks=True)
 
     sp1, sp2 = st.columns(2)
     sp1.markdown("**Regime A: Pre-COPX Basket (`FCX`+`SCCO`, 2001–04/2010)**")
@@ -370,7 +423,8 @@ with tab3:
                     "exit_price": "{:.2f}",
                     "entry_regime_score": "{:.1%}",
                     "net_return": "{:+.1%}",
-                }
+                },
+                na_rep="–",
             ),
             use_container_width=True,
             hide_index=True,

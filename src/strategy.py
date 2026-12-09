@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import numpy as np
 import pandas as pd
 
@@ -10,7 +10,8 @@ from src.config import BACKTEST_START_DATE
 @dataclass(frozen=True)
 class StrategyConfig:
     # Stufe 1: Setup / Regime
-    pct_window_core: str = "5y"          # "3y", "5y", "7y" für Real Copper & Miners/Copper
+    pillar_set: str = "v2_copper_gold"   # "v2_copper_gold" oder "v1_miners_copper"
+    pct_window_core: str = "5y"          # "3y", "5y", "7y" für Real Copper & Säule 2
     pct_window_cot: str = "3y"           # "3y", "5y", "7y" für CFTC COT
     regime_mode: str = "average"         # "average" oder "two_of_three"
     regime_threshold: float = 0.35       # Schwellenwert für Stufe 1
@@ -18,17 +19,21 @@ class StrategyConfig:
 
     # Stufe 2: Trigger / Timing
     entry_sma_weeks: int = 20            # 15, 20, 25, 30, 40
+    require_sma_rising: bool = True      # V2: Entry-SMA heute > vor 4 Wochen
     require_copper_confirm: bool = True  # HG=F > Copper SMA
     require_rs_confirm: bool = False     # Optional: Miners/SPY > RS SMA
 
-    # Stufe 3: Exit & Risiko
+    # Stufe 3: Dual-Leash Exit & Risiko
     overheat_copper_pct: float = 0.80    # Überhitzung Real Copper
     overheat_cot_pct: float = 0.85       # Überhitzung COT
-    exit_sma_weeks: int = 30             # Trendbruch-SMA bei Überhitzung
-    use_stop_loss: bool = True           # Fehlsignal-Stop bei neuem 26W-Tief
+    overheat_exit_sma_weeks: int = 20    # Enge Leine bei Überhitzung
+    trend_exit_sma_weeks: int = 40       # Weite Leine im normalen Aufschwung
+    min_hold_weeks: int = 13             # Mindest-Haltedauer bevor Überhitzungs-Exit feuert
+    use_stop_loss: bool = False          # Optionaler harter 26W-Tief Stop
 
-    # Ausführungskosten
+    # Ausführungskosten & Cash-Zins
     cost_bps_per_side: float = 15.0      # Slippage + Kommission je Einstieg/Ausstieg
+    cash_rate_annual: float = 0.0        # Optionaler Geldmarkt-Zins (z. B. 0.03 für 3% p.a.)
 
 
 def run_backtest(
@@ -36,44 +41,70 @@ def run_backtest(
     cfg: StrategyConfig,
     start_date: str = BACKTEST_START_DATE,
     end_date: str | None = None,
+    only_complete_weeks: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Führt die 2-Stufen-State-Machine und den Point-in-Time-Backtest aus.
+    Führt die V2 2-Stufen-State-Machine (inkl. Dual-Leash-Exit) Point-in-Time aus.
     Gibt (backtest_df, trades_df) zurück.
     """
-    df = weekly.loc[start_date:end_date].copy() if end_date else weekly.loc[start_date:].copy()
+    base = weekly.copy()
+    if only_complete_weeks and "is_complete_week" in base.columns:
+        base = base[base["is_complete_week"]].copy()
 
     col_rc = f"real_copper_pct_{cfg.pct_window_core}"
-    col_mc = f"miners_to_copper_pct_{cfg.pct_window_core}"
+    col_p2 = (
+        f"copper_to_gold_pct_{cfg.pct_window_core}"
+        if cfg.pillar_set == "v2_copper_gold"
+        else f"miners_to_copper_pct_{cfg.pct_window_core}"
+    )
     col_cot = f"cot_pct_{cfg.pct_window_cot}"
     col_m_sma = f"miner_sma_{cfg.entry_sma_weeks}w"
     col_c_sma = f"copper_sma_{cfg.entry_sma_weeks}w"
     col_rs_sma = f"rs_spy_sma_{cfg.entry_sma_weeks}w"
-    col_exit_sma = f"miner_sma_{cfg.exit_sma_weeks}w"
+    col_oh_sma = f"miner_sma_{cfg.overheat_exit_sma_weeks}w"
+    col_long_sma = f"miner_sma_{cfg.trend_exit_sma_weeks}w"
+
+    # Steigung vor dem Zeitraum-Slicing berechnen (kein NaN-Verlust am Start)
+    base["_entry_sma_rising"] = base[col_m_sma] > base[col_m_sma].shift(4)
+
+    df = base.loc[start_date:end_date].copy() if end_date else base.loc[start_date:].copy()
 
     # Stufe 1 Basis-Signale
-    df["regime_score"] = df[[col_rc, col_mc, col_cot]].mean(axis=1)
+    pillar_cols = [col_rc, col_p2, col_cot]
+    df["regime_score"] = df[pillar_cols].mean(axis=1)
+    df["pillar2_pct"] = df[col_p2]
+
     if cfg.regime_mode == "average":
         stage1_raw = df["regime_score"] <= cfg.regime_threshold
     else:
+        n_avail = df[pillar_cols].notna().sum(axis=1)
         hits = (
-            (df[col_rc] <= cfg.regime_threshold).astype(int)
-            + (df[col_mc] <= cfg.regime_threshold).astype(int)
-            + (df[col_cot] <= cfg.regime_threshold).astype(int)
+            (df[col_rc] <= cfg.regime_threshold).fillna(False).astype(int)
+            + (df[col_p2] <= cfg.regime_threshold).fillna(False).astype(int)
+            + (df[col_cot] <= cfg.regime_threshold).fillna(False).astype(int)
         )
-        stage1_raw = hits >= 2
+        # Mind. 2 von 3 (oder 2 von 2 im Warm-up vor Gold-Historie)
+        stage1_raw = (n_avail >= 2) & (hits >= 2)
 
     # Stufe 2 Basis-Signale
     stage2_ok = df["miner_close"] > df[col_m_sma]
+    if cfg.require_sma_rising:
+        stage2_ok = stage2_ok & df["_entry_sma_rising"]
     if cfg.require_copper_confirm:
         stage2_ok = stage2_ok & (df["copper_price"] > df[col_c_sma])
     if cfg.require_rs_confirm:
         stage2_ok = stage2_ok & (df["miners_to_spy"] > df[col_rs_sma])
 
-    # Stufe 3 Exit-Signale
-    overheated = (df[col_rc] >= cfg.overheat_copper_pct) | (df[col_cot] >= cfg.overheat_cot_pct)
-    overheat_exit = overheated & (df["miner_close"] < df[col_exit_sma])
-    stop_exit = (df["miner_close"] < df["miner_low_26w"]) if cfg.use_stop_loss else pd.Series(False, index=df.index)
+    # Stufe 3 Überhitzungs-Regime
+    overheated = (
+        (df[col_rc] >= cfg.overheat_copper_pct)
+        | (df[col_cot] >= cfg.overheat_cot_pct)
+    )
+    stop_exit = (
+        (df["miner_close"] < df["miner_low_26w"])
+        if cfg.use_stop_loss
+        else pd.Series(False, index=df.index)
+    )
 
     # Chronologische State-Machine
     n = len(df)
@@ -83,6 +114,8 @@ def run_backtest(
     exit_reasons: list[str] = []
 
     in_pos = False
+    reclaimed_long_trend = False
+    entry_bar_idx = -1
     weeks_since_s1 = 999
     trades: list[dict] = []
     open_trade: dict | None = None
@@ -91,9 +124,14 @@ def run_backtest(
     exec_dates = df["exec_date"].to_numpy()
     exec_opens = df["exec_open"].to_numpy()
     miner_closes = df["miner_close"].to_numpy()
+    entry_sma_arr = df[col_m_sma].to_numpy()
+    sma_rising_arr = df["_entry_sma_rising"].fillna(False).to_numpy()
+    oh_sma_arr = df[col_oh_sma].to_numpy()
+    long_sma_arr = df[col_long_sma].to_numpy()
+
     s1_raw_arr = stage1_raw.fillna(False).to_numpy()
     s2_ok_arr = stage2_ok.fillna(False).to_numpy()
-    oh_exit_arr = overheat_exit.fillna(False).to_numpy()
+    oh_arr = overheated.fillna(False).to_numpy()
     st_exit_arr = stop_exit.fillna(False).to_numpy()
     score_arr = df["regime_score"].to_numpy()
 
@@ -112,6 +150,10 @@ def run_backtest(
         if not in_pos:
             if s1_active and s2_ok_arr[i]:
                 in_pos = True
+                entry_bar_idx = i
+                reclaimed_long_trend = bool(
+                    not np.isnan(long_sma_arr[i]) and miner_closes[i] >= long_sma_arr[i]
+                )
                 status = "BUY_SIGNAL"
                 open_trade = {
                     "entry_signal_date": idx_dates[i],
@@ -124,15 +166,47 @@ def run_backtest(
             else:
                 status = "NEUTRAL"
         else:
-            if oh_exit_arr[i] or st_exit_arr[i]:
+            hold_weeks = i - entry_bar_idx
+            if not np.isnan(long_sma_arr[i]) and miner_closes[i] >= long_sma_arr[i]:
+                reclaimed_long_trend = True
+
+            # Dual-Leash Exit-Hierarchie
+            trig_overheat = (
+                oh_arr[i]
+                and (hold_weeks >= cfg.min_hold_weeks)
+                and (not np.isnan(oh_sma_arr[i]))
+                and (miner_closes[i] < oh_sma_arr[i])
+            )
+            trig_long_trend = (
+                reclaimed_long_trend
+                and (not np.isnan(long_sma_arr[i]))
+                and (miner_closes[i] < long_sma_arr[i])
+            )
+            trig_failed_bottom = (
+                (not reclaimed_long_trend)
+                and (not np.isnan(entry_sma_arr[i]))
+                and (miner_closes[i] < entry_sma_arr[i])
+                and (not sma_rising_arr[i])
+            )
+            trig_stop = bool(st_exit_arr[i])
+
+            if trig_overheat or trig_long_trend or trig_failed_bottom or trig_stop:
                 in_pos = False
+                reclaimed_long_trend = False
                 status = "EXIT_SIGNAL"
-                reason = "OVERHEAT_TRENDBREAK" if oh_exit_arr[i] else "STOP_26W_LOW"
+                if trig_overheat:
+                    reason = "OVERHEAT_TRENDBREAK"
+                elif trig_long_trend:
+                    reason = f"LONG_TREND_{cfg.trend_exit_sma_weeks}W"
+                elif trig_failed_bottom:
+                    reason = "FAILED_BOTTOM"
+                else:
+                    reason = "STOP_26W_LOW"
+
                 if open_trade is not None:
                     exit_px = float(exec_opens[i]) if not np.isnan(exec_opens[i]) else float(miner_closes[i])
                     gross_ret = exit_px / open_trade["entry_price"] - 1.0
                     net_ret = (1.0 + gross_ret) * (1.0 - cost_rate) ** 2 - 1.0
-                    hold_weeks = int((idx_dates[i] - open_trade["entry_signal_date"]).days / 7)
                     trades.append(
                         {
                             **open_trade,
@@ -157,7 +231,7 @@ def run_backtest(
     if open_trade is not None:
         mtm_px = float(miner_closes[-1])
         net_ret = (mtm_px / open_trade["entry_price"]) * (1.0 - cost_rate) - 1.0
-        hold_weeks = int((idx_dates[-1] - open_trade["entry_signal_date"]).days / 7)
+        hold_weeks = (n - 1) - entry_bar_idx
         trades.append(
             {
                 **open_trade,
@@ -179,21 +253,20 @@ def run_backtest(
     df["exit_reason"] = exit_reasons
 
     # Exakte Periodenrendite: Montag-Open nach Woche t-1 bis Montag-Open nach Woche t
-    # Für die allerletzte Woche (exec_open = NaN) nutzen wir miner_close als Mark-to-Market
     exec_series = df["exec_open"].copy()
     if pd.isna(exec_series.iloc[-1]):
         exec_series.iloc[-1] = df["miner_close"].iloc[-1]
 
-    # Position aus Woche t-1 hält das Asset von exec_open[t-1] bis exec_open[t]
     held_pos = df["target_pos"].shift(1).fillna(0).astype(int)
     turnover = df["target_pos"].diff().abs().fillna(df["target_pos"].abs())
 
     bh_ret = exec_series.pct_change().fillna(0.0)
-    strat_gross = held_pos * bh_ret
-    # Transaktionskosten fallen bei Positionswechsel am jeweiligen Execution-Tag an
+    weekly_cash_ret = (1.0 + cfg.cash_rate_annual) ** (1.0 / 52.0) - 1.0
+    strat_gross = held_pos * bh_ret + (1 - held_pos) * weekly_cash_ret
     tx_cost = turnover.shift(1).fillna(0.0) * cost_rate
     strat_net = strat_gross - tx_cost
 
+    df["held_pos"] = held_pos
     df["bh_ret"] = bh_ret
     df["strat_ret"] = strat_net
     df["bh_equity"] = (1.0 + bh_ret).cumprod()
@@ -240,16 +313,26 @@ def compute_backtest_summary(bt_df: pd.DataFrame, trades_df: pd.DataFrame) -> pd
     b_metrics = _calc_series_metrics(bt_df["bh_ret"])
 
     exposure = float(bt_df["target_pos"].mean())
+
+    # Annualisierte Rendite streng während investierter Wochen (faire Zyklus-Qualität)
+    inv_rets = bt_df.loc[bt_df["held_pos"] == 1, "strat_ret"]
+    if len(inv_rets) >= 4:
+        inv_cagr = float((1.0 + inv_rets).prod() ** (52.0 / len(inv_rets)) - 1.0)
+    else:
+        inv_cagr = np.nan
+
     closed = trades_df[trades_df["status"] == "CLOSED"] if not trades_df.empty else pd.DataFrame()
     n_trades = len(closed)
     hit_rate = float((closed["net_return"] > 0).mean()) if n_trades > 0 else np.nan
     avg_trade = float(closed["net_return"].mean()) if n_trades > 0 else np.nan
 
+    s_metrics["Ann. Return (nur investiert)"] = inv_cagr
     s_metrics["Exposure (% Zeit)"] = exposure
     s_metrics["Abgeschlossene Trades"] = float(n_trades)
     s_metrics["Hit Rate (Trades)"] = hit_rate
     s_metrics["Ø Trade Return (Netto)"] = avg_trade
 
+    b_metrics["Ann. Return (nur investiert)"] = b_metrics.get("CAGR", np.nan)
     b_metrics["Exposure (% Zeit)"] = 1.0
     b_metrics["Abgeschlossene Trades"] = 1.0
     b_metrics["Hit Rate (Trades)"] = 1.0 if b_metrics.get("Total Return", 0) > 0 else 0.0
@@ -274,21 +357,7 @@ def run_sensitivity_grid(
 
     for thr in thresholds:
         for sma in sma_windows:
-            cfg = StrategyConfig(
-                pct_window_core=base_cfg.pct_window_core,
-                pct_window_cot=base_cfg.pct_window_cot,
-                regime_mode=base_cfg.regime_mode,
-                regime_threshold=thr,
-                grace_weeks=base_cfg.grace_weeks,
-                entry_sma_weeks=sma,
-                require_copper_confirm=base_cfg.require_copper_confirm,
-                require_rs_confirm=base_cfg.require_rs_confirm,
-                overheat_copper_pct=base_cfg.overheat_copper_pct,
-                overheat_cot_pct=base_cfg.overheat_cot_pct,
-                exit_sma_weeks=base_cfg.exit_sma_weeks,
-                use_stop_loss=base_cfg.use_stop_loss,
-                cost_bps_per_side=base_cfg.cost_bps_per_side,
-            )
+            cfg = replace(base_cfg, regime_threshold=thr, entry_sma_weeks=sma)
             bt, _ = run_backtest(weekly, cfg, start_date=start_date)
             m = _calc_series_metrics(bt["strat_ret"])
             sharpe_grid.loc[thr, sma] = m.get("Sharpe Ratio", np.nan)

@@ -1,0 +1,18 @@
+{
+  "week_end": "2026-12-04",
+  "status": "NEUTRAL",
+  "exit_reason": "",
+  "target_pos": 0,
+  "stage1_active": false,
+  "stage2_ok": false,
+  "regime_score": 0.3744,
+  "real_copper_pct_5y": 0.7885,
+  "copper_to_gold_pct_5y": 0.2385,
+  "cot_pct_3y": 0.0962,
+  "miner_close": 63.53,
+  "copper_price": 5.58,
+  "last_trade_date": "2026-12-04",
+  "cot_report_date": "2026-12-01",
+  "cpi_obs_date": "2026-10",
+  "updated_at_utc": "2026-12-09T21:53:50Z"
+}

@@ -11,20 +11,25 @@ HORIZONS_WEEKS = {
     "24M (104W)": 104,
 }
 
-# Übersicht aller validierbaren Faktoren (Kern + Diagnose)
+# Übersicht aller validierbaren Faktoren (V2 Kern + V1 Vergleich + Diagnose)
 FACTOR_CATALOG = {
-    "regime_score_5y": {
-        "label": "Kombinierter Stufe-1 Regime-Score (Ø 3 Kern-Säulen)",
+    "regime_score_v2": {
+        "label": "V2 Regime-Score (Ø Real Cu 5J + Copper/Gold 5J + COT 3J)",
         "is_percentile": True,
-        "invert": False,  # Niedrig = günstig
+        "invert": False,
+    },
+    "regime_score_v1": {
+        "label": "V1 Regime-Score (Alt: Real Cu + Miners/Cu + COT)",
+        "is_percentile": True,
+        "invert": False,
     },
     "real_copper_pct_5y": {
         "label": "Säule 1: Realer Kupferpreis (5J-Perzentil)",
         "is_percentile": True,
         "invert": False,
     },
-    "miners_to_copper_pct_5y": {
-        "label": "Säule 2: Miners/Copper-Ratio (5J-Perzentil)",
+    "copper_to_gold_pct_5y": {
+        "label": "Säule 2 (V2): Copper/Gold-Ratio (5J-Perzentil)",
         "is_percentile": True,
         "invert": False,
     },
@@ -33,15 +38,15 @@ FACTOR_CATALOG = {
         "is_percentile": True,
         "invert": False,
     },
-    "copper_to_gold_pct_5y": {
-        "label": "Diagnose: Copper/Gold-Ratio (5J-Perzentil)",
-        "is_percentile": True,
-        "invert": False,
-    },
     "hy_oas_pct_5y": {
         "label": "Diagnose: US High Yield OAS Stress (5J-Perzentil, hoch = Stress)",
         "is_percentile": True,
-        "invert": True,  # Hoch = Kreditstress = potenziell günstig
+        "invert": True,
+    },
+    "miners_to_copper_pct_5y": {
+        "label": "Archiv (V1): Miners/Copper-Ratio (5J-Perzentil)",
+        "is_percentile": True,
+        "invert": False,
     },
     "miner_dd_3y": {
         "label": "Diagnose: Miner-Proxy 3J-Drawdown",
@@ -51,20 +56,30 @@ FACTOR_CATALOG = {
 }
 
 
-def add_composite_and_forward_returns(weekly: pd.DataFrame) -> pd.DataFrame:
+def add_composite_and_forward_returns(
+    weekly: pd.DataFrame,
+    only_complete_weeks: bool = True,
+) -> pd.DataFrame:
     """
-    Ergänzt den kombinierten Stufe-1-Score sowie Forward Returns auf Basis von
+    Ergänzt V2- und V1-Regime-Scores sowie Forward Returns auf Basis von
     exec_open (strikt t+1 Montag Open -> kein Same-Bar-Bias).
     """
     df = weekly.copy()
+    if only_complete_weeks and "is_complete_week" in df.columns:
+        df = df[df["is_complete_week"]].copy()
 
-    # Gleichgewichteter Kern-Regime-Score (3 Säulen)
-    df["regime_score_5y"] = df[
+    # V2 Kern-Score: Real Copper + Copper/Gold + CFTC COT (skipna=True für Warm-up 2001–2004)
+    df["regime_score_v2"] = df[
+        ["real_copper_pct_5y", "copper_to_gold_pct_5y", "cot_pct_3y"]
+    ].mean(axis=1)
+
+    # V1 Vergleichs-Score
+    df["regime_score_v1"] = df[
         ["real_copper_pct_5y", "miners_to_copper_pct_5y", "cot_pct_3y"]
     ].mean(axis=1)
 
     # Forward Returns: Einstieg Montag nach Woche t -> Ausstieg Montag nach Woche t + h
-    for label, h in HORIZONS_WEEKS.items():
+    for _, h in HORIZONS_WEEKS.items():
         df[f"fwd_ret_{h}w"] = df["exec_open"].shift(-h) / df["exec_open"] - 1.0
 
     return df

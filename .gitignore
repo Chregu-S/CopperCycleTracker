@@ -5,5 +5,6 @@ venv/
 .env
 data/raw/
 data/processed/*.parquet
+!data/processed/master_weekly.parquet
 !data/processed/state.json
 .DS_Store

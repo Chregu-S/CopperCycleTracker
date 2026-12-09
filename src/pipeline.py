@@ -199,7 +199,7 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
     fred_raw = fetch_all_fred(force_refresh=force_refresh)
     cftc_df = fetch_cftc_copper(force_refresh_current_year=force_refresh).copy()
 
-    # Einheitliche datetime64[ns]-Normierung für alle Quellen (Pandas 3.x Kompatibilität)
+    # Einheitliche datetime64[ns]-Normierung für alle Quellen
     yf_data = {k: _normalize_dt_index(v) for k, v in yf_raw.items()}
     fred_data = {k: _normalize_dt_index(v) for k, v in fred_raw.items()}
     cftc_df["report_date"] = _to_dt_ns(cftc_df["report_date"])
@@ -209,10 +209,6 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
     daily["copper_price"] = build_spliced_copper_price(yf_data["HG"], fred_data["PCOPPUSDM"], daily.index)
     daily["gold_price"] = yf_data["GC"]["Close"].reindex(daily.index).ffill()
     daily["spy_close"] = yf_data["SPY"]["Adj Close"].reindex(daily.index).ffill()
-
-    # High Yield OAS mit +1 Handelstag Lag
-    hy_daily = fred_data["HY_OAS"].shift(PUBLICATION_LAGS["HY_OAS_TRADING_DAYS"])
-    daily["hy_oas"] = hy_daily.reindex(daily.index).ffill()
 
     daily.to_parquet(DAILY_PARQUET)
     logger.info("Gespeichert: %s (%d Handelstage)", DAILY_PARQUET.name, len(daily))
@@ -225,6 +221,14 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
 
     last_trade_date = daily.index.to_series().resample("W-FRI").last()
     weekly["last_trade_date"] = _to_dt_ns(last_trade_date.reindex(weekly.index))
+
+    # Markierung abgeschlossener Wochen (verhindert verfrühte Mittwochs-Signale)
+    now_ny = pd.Timestamp.now(tz="America/New_York")
+    today_ny = now_ny.date()
+    weekly["is_complete_week"] = [
+        (d.date() < today_ny) or (d.date() == today_ny and now_ny.hour >= 17)
+        for d in weekly.index
+    ]
 
     # 3. Point-in-Time Merge: CPIAUCNS (Monatsende + 20 Kalendertage)
     cpi_pit = _apply_month_end_lag(
@@ -242,7 +246,24 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
         direction="backward",
     )
 
-    # 4. Point-in-Time Merge: CFTC COT (Report Dienstag + 3 Tage = Freitag 15:30 ET)
+    # 4. Point-in-Time Merge: US High Yield OAS (T+1 Werktag Release)
+    hy_pit = fred_data["HY_OAS"].dropna().reset_index()
+    hy_pit.columns = ["hy_obs_date", "hy_oas"]
+    hy_pit["hy_obs_date"] = _to_dt_ns(hy_pit["hy_obs_date"])
+    hy_pit["hy_avail_date"] = _to_dt_ns(
+        hy_pit["hy_obs_date"] + pd.offsets.BDay(PUBLICATION_LAGS["HY_OAS_TRADING_DAYS"])
+    )
+    hy_pit = hy_pit.sort_values("hy_avail_date")
+
+    weekly_reset = pd.merge_asof(
+        weekly_reset,
+        hy_pit[["hy_avail_date", "hy_obs_date", "hy_oas"]],
+        left_on="week_end",
+        right_on="hy_avail_date",
+        direction="backward",
+    )
+
+    # 5. Point-in-Time Merge: CFTC COT (Report Dienstag + 3 Tage = Freitag 15:30 ET)
     cftc_pit = cftc_df.copy()
     cftc_pit["cot_avail_date"] = _to_dt_ns(
         cftc_pit["report_date"] + pd.to_timedelta(PUBLICATION_LAGS["CFTC_COT_CALENDAR_DAYS"], unit="D")
@@ -259,7 +280,7 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
         direction="backward",
     )
 
-    # 5. Execution-Preise (erster Handelstag STRIKT NACH week_end -> Montag Open/Close)
+    # 6. Execution-Preise (erster Handelstag STRIKT NACH week_end -> Montag Open/Close)
     exec_lookup = daily[["miner_open", "miner_close"]].reset_index().rename(
         columns={"date": "exec_date", "miner_open": "exec_open", "miner_close": "exec_close"}
     )
@@ -276,14 +297,14 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
 
     weekly = weekly_reset.set_index("week_end")
 
-    # 6. Ökonomische Basis-Faktoren berechnen
+    # 7. Ökonomische Basis-Faktoren berechnen
     weekly["real_copper"] = weekly["copper_price"] / (weekly["cpi_nsa"] / 100.0)
     weekly["miners_to_copper"] = weekly["miner_close"] / weekly["copper_price"]
     weekly["copper_to_gold"] = weekly["copper_price"] / weekly["gold_price"]
     weekly["miners_to_spy"] = weekly["miner_close"] / weekly["spy_close"]
     weekly["miner_dd_3y"] = weekly["miner_close"] / weekly["miner_close"].rolling(156, min_periods=52).max() - 1.0
 
-    # 7. Point-in-Time Rolling-Perzentile (3J, 5J, 7J für Sensitivitäts-Checks)
+    # 8. Point-in-Time Rolling-Perzentile (3J, 5J, 7J für Sensitivitäts-Checks)
     pct_factors = {
         "real_copper": "real_copper",
         "miners_to_copper": "miners_to_copper",
@@ -295,7 +316,7 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
         for label, win in PERCENTILE_WINDOWS_WEEKS.items():
             weekly[f"{short_name}_pct_{label}"] = _rolling_percentile(weekly[col], window=win)
 
-    # 8. Stufe-2 Trend- & Bestätigungs-Indikatoren (Plateau-Fenster 15W–40W)
+    # 9. Stufe-2 Trend- & Bestätigungs-Indikatoren (Plateau-Fenster 15W–40W)
     for w in SMA_WINDOWS_WEEKS:
         weekly[f"miner_sma_{w}w"] = weekly["miner_close"].rolling(w).mean()
         weekly[f"copper_sma_{w}w"] = weekly["copper_price"].rolling(w).mean()
@@ -306,10 +327,11 @@ def run_data_pipeline(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.Dat
 
     weekly.to_parquet(WEEKLY_PARQUET)
     logger.info(
-        "Gespeichert: %s (%d Wochen, %s bis %s)",
+        "Gespeichert: %s (%d Wochen, %s bis %s | abgeschlossen: %d)",
         WEEKLY_PARQUET.name,
         len(weekly),
         weekly.index.min().date(),
         weekly.index.max().date(),
+        int(weekly["is_complete_week"].sum()),
     )
     return daily, weekly

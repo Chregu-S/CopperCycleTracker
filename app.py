@@ -92,7 +92,7 @@ regime_mode = st.sidebar.radio(
     options=["average", "two_of_three"],
     format_func=lambda x: "Ø Regime-Score" if x == "average" else "Mind. 2 aus 3 Säulen",
 )
-regime_threshold = st.sidebar.slider("Setup-Schwelle (Perzentil)", 0.15, 0.50, 0.35, 0.05)
+regime_threshold = st.sidebar.slider("Setup-Schwelle (Perzentil)", 0.15, 0.50, 0.30, 0.05)
 pct_window_core = st.sidebar.selectbox("Rolling-Fenster (Real Cu & Säule 2)", ["3y", "5y", "7y"], index=1)
 pct_window_cot = st.sidebar.selectbox("Rolling-Fenster (CFTC COT)", ["3y", "5y", "7y"], index=0)
 grace_weeks = st.sidebar.slider("Grace-Window nach Setup (Wochen)", 0, 16, 8, 2)

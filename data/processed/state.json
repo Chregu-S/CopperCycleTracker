@@ -1,18 +1,18 @@
 {
-  "week_end": "2026-12-18",
+  "week_end": "2026-12-25",
   "status": "NEUTRAL",
   "exit_reason": "",
   "target_pos": 0,
   "stage1_active": false,
   "stage2_ok": false,
-  "regime_score": 0.3607,
-  "real_copper_pct_5y": 0.7231,
-  "copper_to_gold_pct_5y": 0.2308,
+  "regime_score": 0.385,
+  "real_copper_pct_5y": 0.7615,
+  "copper_to_gold_pct_5y": 0.2654,
   "cot_pct_3y": 0.1282,
-  "miner_close": 60.99,
-  "copper_price": 5.38,
-  "last_trade_date": "2026-12-18",
-  "cot_report_date": "2026-12-14",
-  "cpi_obs_date": "2026-10",
-  "updated_at_utc": "2026-12-19T13:42:25Z"
+  "miner_close": 61.24,
+  "copper_price": 5.45,
+  "last_trade_date": "2026-12-24",
+  "cot_report_date": "2026-12-21",
+  "cpi_obs_date": "2026-11",
+  "updated_at_utc": "2026-12-26T14:34:08Z"
 }
